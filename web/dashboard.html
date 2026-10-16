@@ -37,7 +37,9 @@
 const D = {"shop": "烤馒头店", "range": "2026-09-01 ~ 2026-09-07", "days": ["2026-09-01", "2026-09-02", "2026-09-03", "2026-09-04", "2026-09-05", "2026-09-06", "2026-09-07"], "income": [1025.3, 521.0, 742.6, 668.4, 705.2, 892.1, 610.3], "expense": [78.0, 78.5, 150.0, 65.0, 42.3, 178.0, 200.0], "net": [947.3, 442.5, 592.6, 603.4, 662.9, 714.1, 410.3], "gross_rate": [92.4, 91.1, 100.0, 90.3, 100.0, 93.5, 100.0], "acc": [{"name": "主营业务成本-食材", "value": 247.5}, {"name": "销售费用-房租", "value": 200.0}, {"name": "管理费用-水电燃气", "value": 150.0}, {"name": "销售费用-人工", "value": 120.0}, {"name": "销售费用-平台佣金", "value": 42.3}, {"name": "主营业务成本-包装耗材", "value": 32.0}], "kpi": {"days": 7, "income": 5164.9, "expense": 791.8, "net": 4373.1, "gross_rate": 95.2, "avg_income": 737.84, "food_rate": 4.8}};
 const money = n => n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 document.getElementById('shop').textContent = D.shop + ' 经营看板';
-document.getElementById('sub').textContent = '统计区间 ' + D.range + ' ｜ 共 ' + D.kpi.days + ' 天 ｜ 票据 AI 识别 + 自动入账';
+document.getElementById('sub').textContent = D.days.length
+  ? '统计区间 ' + D.range + ' ｜ 共 ' + D.kpi.days + ' 天 ｜ 票据 AI 识别 + 自动入账'
+  : '暂无有效票据数据';
 const kpiList = [
   ['营业额合计', money(D.kpi.income) + ' 元'],
   ['支出合计', money(D.kpi.expense) + ' 元'],
@@ -51,55 +53,74 @@ document.getElementById('kpis').innerHTML = kpiList.map(function(k){
 }).join('');
 
 const base = {color:['#3b6cf6','#e8663c','#22a06b','#8b5cf6','#f4b740','#12b5cb'], textStyle:{fontSize:11}};
-const c1 = echarts.init(document.getElementById('c1'));
-c1.setOption(Object.assign({}, base, {
-  tooltip:{trigger:'axis'}, legend:{top:0,itemWidth:10,itemHeight:8,textStyle:{fontSize:11}},
-  grid:{left:46,right:12,top:34,bottom:26},
-  xAxis:{type:'category',data:D.days.map(function(d){return d.slice(5)}),axisLabel:{fontSize:10}},
-  yAxis:{type:'value',axisLabel:{fontSize:10}},
-  series:[
-    {name:'营业额',type:'bar',data:D.income,itemStyle:{borderRadius:[4,4,0,0]}},
-    {name:'支出',type:'bar',data:D.expense,itemStyle:{borderRadius:[4,4,0,0]}}
-  ]
-}));
+const charts = [];
+function emptyChart(el, msg){
+  el.innerHTML = '<div style="height:100%;display:flex;align-items:center;justify-content:center;color:#7c8798;font-size:13px">' + (msg || '暂无数据') + '</div>';
+}
+if (typeof echarts === 'undefined') {
+  document.querySelectorAll('.chart').forEach(function(el){ emptyChart(el, 'ECharts 资源未加载'); });
+} else if (!D.days.length) {
+  document.querySelectorAll('.chart').forEach(function(el){ emptyChart(el, '暂无票据数据'); });
+} else {
+  const c1 = echarts.init(document.getElementById('c1'));
+  c1.setOption(Object.assign({}, base, {
+    tooltip:{trigger:'axis'}, legend:{top:0,itemWidth:10,itemHeight:8,textStyle:{fontSize:11}},
+    grid:{left:46,right:12,top:34,bottom:26},
+    xAxis:{type:'category',data:D.days.map(function(d){return d.slice(5)}),axisLabel:{fontSize:10}},
+    yAxis:{type:'value',axisLabel:{fontSize:10}},
+    series:[
+      {name:'营业额',type:'bar',data:D.income,itemStyle:{borderRadius:[4,4,0,0]}},
+      {name:'支出',type:'bar',data:D.expense,itemStyle:{borderRadius:[4,4,0,0]}}
+    ]
+  }));
+  charts.push(c1);
 
-const c2 = echarts.init(document.getElementById('c2'));
-c2.setOption(Object.assign({}, base, {
-  tooltip:{trigger:'item',formatter:'{b}<br/>{c} 元 ({d}%)'},
-  legend:{bottom:0,itemWidth:10,itemHeight:8,textStyle:{fontSize:10}},
-  series:[{type:'pie',radius:['42%','68%'],center:['50%','42%'],
-    label:{fontSize:10,formatter:'{b}\n{d}%'},
-    data:D.acc}]
-}));
+  const c2el = document.getElementById('c2');
+  if (D.acc.length) {
+    const c2 = echarts.init(c2el);
+    c2.setOption(Object.assign({}, base, {
+      tooltip:{trigger:'item',formatter:'{b}<br/>{c} 元 ({d}%)'},
+      legend:{bottom:0,itemWidth:10,itemHeight:8,textStyle:{fontSize:10}},
+      series:[{type:'pie',radius:['42%','68%'],center:['50%','42%'],
+        label:{fontSize:10,formatter:'{b}\n{d}%'},
+        data:D.acc}]
+    }));
+    charts.push(c2);
+  } else {
+    emptyChart(c2el, '暂无支出数据');
+  }
 
-const c3 = echarts.init(document.getElementById('c3'));
-c3.setOption(Object.assign({}, base, {
-  tooltip:{trigger:'axis'}, legend:{top:0,itemWidth:10,itemHeight:8,textStyle:{fontSize:11}},
-  grid:{left:46,right:44,top:34,bottom:26},
-  xAxis:{type:'category',data:D.days.map(function(d){return d.slice(5)}),axisLabel:{fontSize:10}},
-  yAxis:[{type:'value',name:'净额',axisLabel:{fontSize:10}},
-         {type:'value',name:'毛利率%',axisLabel:{fontSize:10}}],
-  series:[
-    {name:'当日净额',type:'line',smooth:true,areaStyle:{opacity:.12},data:D.net},
-    {name:'毛利率%',type:'line',yAxisIndex:1,smooth:true,data:D.gross_rate}
-  ]
-}));
+  const c3 = echarts.init(document.getElementById('c3'));
+  c3.setOption(Object.assign({}, base, {
+    tooltip:{trigger:'axis'}, legend:{top:0,itemWidth:10,itemHeight:8,textStyle:{fontSize:11}},
+    grid:{left:46,right:44,top:34,bottom:26},
+    xAxis:{type:'category',data:D.days.map(function(d){return d.slice(5)}),axisLabel:{fontSize:10}},
+    yAxis:[{type:'value',name:'净额',axisLabel:{fontSize:10}},
+           {type:'value',name:'毛利率%',axisLabel:{fontSize:10}}],
+    series:[
+      {name:'当日净额',type:'line',smooth:true,areaStyle:{opacity:.12},data:D.net},
+      {name:'毛利率%',type:'line',yAxisIndex:1,smooth:true,data:D.gross_rate}
+    ]
+  }));
+  charts.push(c3);
 
-const c4 = echarts.init(document.getElementById('c4'));
-c4.setOption(Object.assign({}, base, {
-  tooltip:{trigger:'axis',axisPointer:{type:'shadow'}},
-  grid:{left:56,right:14,top:20,bottom:26},
-  xAxis:{type:'category',data:['总收入','总支出','净现金流'],axisLabel:{fontSize:11}},
-  yAxis:{type:'value',axisLabel:{fontSize:10}},
-  series:[{type:'bar',barWidth:'42%',
-    label:{show:true,position:'top',fontSize:11},
-    data:[
-      {value:D.kpi.income,itemStyle:{color:'#3b6cf6'}},
-      {value:D.kpi.expense,itemStyle:{color:'#e8663c'}},
-      {value:D.kpi.net,itemStyle:{color:'#22a06b'}}
-    ]}]
-}));
-window.addEventListener('resize',function(){[c1,c2,c3,c4].forEach(function(c){c.resize()})});
+  const c4 = echarts.init(document.getElementById('c4'));
+  c4.setOption(Object.assign({}, base, {
+    tooltip:{trigger:'axis',axisPointer:{type:'shadow'}},
+    grid:{left:56,right:14,top:20,bottom:26},
+    xAxis:{type:'category',data:['总收入','总支出','净现金流'],axisLabel:{fontSize:11}},
+    yAxis:{type:'value',axisLabel:{fontSize:10}},
+    series:[{type:'bar',barWidth:'42%',
+      label:{show:true,position:'top',fontSize:11},
+      data:[
+        {value:D.kpi.income,itemStyle:{color:'#3b6cf6'}},
+        {value:D.kpi.expense,itemStyle:{color:'#e8663c'}},
+        {value:D.kpi.net,itemStyle:{color:'#22a06b'}}
+      ]}]
+  }));
+  charts.push(c4);
+}
+window.addEventListener('resize',function(){charts.forEach(function(c){c.resize()})});
 </script>
 </body>
 </html>
