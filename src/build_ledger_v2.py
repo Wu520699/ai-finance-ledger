@@ -5,11 +5,11 @@ AI 票据智能台账 v0.2（业财融合实践 · 小微餐饮）
 在 v0.1 基础上补三块：
   1. 数据质量校验与「待复核清单」（重复票号 / 疑似重复 / 金额与日期异常 / 一图多笔）
   2. 现金日结与库存现金校验（现金收付逐日结平，负数报警）
-  3. 月度汇总与环比、毛利率（经营分析口径）
+  3. 月度汇总与环比、毛利率（食材口径，按食材成本估算）
 
-输入：data/raw_tickets.csv（AI 从票据 / 收款截图识别出的结构化数据）
+输入：data/raw_tickets_v2.csv（AI 从票据 / 收款截图识别出的结构化数据，7 列含「票据号」）
 输出：out/台账_v2.xlsx（明细台账 / 待复核清单 / 科目汇总 / 月度汇总 / 现金日结 / 经营小结）
-用法：python3 src/build_ledger_v2.py [--src data/raw_tickets.csv] [--out out/台账_v2.xlsx]
+用法：python3 src/build_ledger_v2.py [--src data/raw_tickets_v2.csv] [--out out/台账_v2.xlsx] [--cash-begin 300]
 """
 import argparse
 import csv
@@ -159,28 +159,49 @@ def load(src):
         if len(lines) > 1:
             issues.append((lines[1], "同一张图对应多笔", img))
 
-    flag = {i[0] for i in issues}
-    for r in rows:
-        r["校验"] = "待复核" if r["行号"] in flag else "OK"
+    mark_review(rows, issues)
     return rows, issues
 
 
-def cash_check(rows, issues, begin=0.0):
-    """现金日结：逐日结平，累计不能为负（begin 为期初库存现金）"""
-    days = defaultdict(lambda: [0.0, 0.0])
+def review_stats(issues):
+    """统一复核口径：返回 (待复核行号去重列表, 校验问题条目数)。
+
+    待复核按明细行去重（一行多个问题只算一行）；校验问题按条目计数。
+    """
+    lines = sorted({i[0] for i in issues if i[0] > 0})
+    return lines, len(issues)
+
+
+def mark_review(rows, issues):
+    """按问题行号回写明细台账「校验」列，保证与待复核行数一致。"""
+    flag = set(review_stats(issues)[0])
     for r in rows:
-        if any(k in r["支付方式"] for k in CASH_KEYS):
-            if r["收付"] == "收":
-                days[r["日期"]][0] += r["金额"]
-            elif r["收付"] == "支":
-                days[r["日期"]][1] += r["金额"]
+        r["校验"] = "待复核" if r["行号"] in flag else "OK"
+
+
+def cash_check(rows, issues, begin=0.0):
+    """现金日结：逐日结平，累计不能为负（begin 为期初库存现金）。
+
+    负数报警定位到该日期最后一笔现金流水的 CSV 行号，避免出现「第-行」这种无法回查的占位行号。
+    """
+    days = defaultdict(lambda: [0.0, 0.0, 0])  # [现金收入, 现金支出, 该日最后一笔现金行的 CSV 行号]
+    for r in rows:
+        if not any(k in r["支付方式"] for k in CASH_KEYS):
+            continue
+        if r["收付"] == "收":
+            days[r["日期"]][0] += r["金额"]
+        elif r["收付"] == "支":
+            days[r["日期"]][1] += r["金额"]
+        else:
+            continue
+        days[r["日期"]][2] = r["行号"]
     out, balance = [], float(begin)
     for d in sorted(days):
-        inc, exp = days[d]
+        inc, exp, last_row = days[d]
         balance += inc - exp
         out.append({"日期": d, "现金收入": inc, "现金支出": exp, "日净额": inc - exp, "累计库存": balance})
         if balance < 0:
-            issues.append((0, "库存现金出现负数", "%s 累计 %s 元" % (d, round(balance, 2))))
+            issues.append((last_row, "库存现金出现负数", "%s 累计 %s 元" % (d, round(balance, 2))))
     return out
 
 
@@ -264,11 +285,11 @@ def write_excel(path, rows, issues, cash, months, kpi):
     numfmt(ws_acc, ["C"], PERCENT_FMT)
 
     # 月度汇总
-    ws_month = sheet("月度汇总", ["月份", "收入", "支出", "净额", "食材成本", "毛利率", "净额环比"],
+    ws_month = sheet("月度汇总", ["月份", "收入", "支出", "净额", "食材成本", "毛利率（食材口径）", "净额环比"],
                      [[m["月份"], round(m["收入"], 2), round(m["支出"], 2), round(m["净额"], 2),
                        round(m["食材成本"], 2), round(m["毛利率"], 4),
                        ("-" if m["净额环比"] is None else round(m["净额环比"], 4))] for m in months],
-                     [10, 12, 12, 12, 12, 10, 12])
+                     [10, 12, 12, 12, 12, 18, 12])
     numfmt(ws_month, ["B", "C", "D", "E"], MONEY_FMT)
     numfmt(ws_month, ["F", "G"], PERCENT_FMT)
 
@@ -287,8 +308,8 @@ def write_excel(path, rows, issues, cash, months, kpi):
         c.fill = head_fill
     for k, v in kpi:
         ws.append([k, v])
-    ws.column_dimensions["A"].width = 24
-    ws.column_dimensions["B"].width = 40
+    ws.column_dimensions["A"].width = 26
+    ws.column_dimensions["B"].width = 64
     for row in ws.iter_rows():
         for c in row:
             c.alignment = Alignment(vertical="center")
@@ -301,6 +322,9 @@ def write_excel(path, rows, issues, cash, months, kpi):
 def main():
     ap = argparse.ArgumentParser(
         description="AI 票据智能台账 v0.2：数据校验、现金日结、月度汇总并输出 Excel 台账。",
+        epilog="指标口径：待复核行数 = 明细台账「校验」列为「待复核」的行数（同一行多个问题只算一行，"
+               "含现金日结这类能定位到现金行的日级问题）；校验问题条数 = 「待复核清单」中的问题条目总数"
+               "（同一行可有多条，故通常大于等于待复核行数）。",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--src", default=DEFAULT_SRC, help="票据流水 CSV 路径")
     ap.add_argument("--out", default=DEFAULT_OUT, help="台账 Excel 输出路径")
@@ -312,13 +336,15 @@ def main():
 
     rows, issues = load(args.src)
     cash = cash_check(rows, issues, args.cash_begin)
+    mark_review(rows, issues)  # 现金日结问题也要回写到明细行的「校验」列
     months = monthly(rows)
 
     income = sum(r["金额"] for r in rows if r["收付"] == "收")
     expense = sum(r["金额"] for r in rows if r["收付"] == "支")
     food = sum(r["金额"] for r in rows if r["收付"] == "支" and r["科目"] == "主营业务成本-食材")
     days = len({r["日期"] for r in rows if r["日期"]})
-    review = len({i[0] for i in issues if i[0] > 0})
+    review_lines, issue_count = review_stats(issues)
+    review = len(review_lines)
     worst = max(rows, key=lambda r: r["金额"]) if rows else None
 
     kpi = [
@@ -328,23 +354,24 @@ def main():
         ("支出合计", round(expense, 2)),
         ("净额", round(income - expense, 2)),
         ("食材成本", round(food, 2)),
-        ("毛利率", round((income - food) / income, 4) if income else 0),
+        ("毛利率（食材口径）", round((income - food) / income, 4) if income else 0),
         ("日均支出", round(expense / days, 2) if days else 0),
         ("最大单笔", "%s 元（%s）" % (round(worst["金额"], 2), worst["摘要"]) if worst else "-"),
-        ("待复核条目", review),
-        ("校验问题条数", len(issues)),
-        ("校验通过率", round(1 - review / len(rows), 4) if rows else 0),
+        ("待复核行数（去重）", review),
+        ("校验问题条数（一行可多条）", issue_count),
+        ("校验通过率（按行）", round(1 - review / len(rows), 4) if rows else 0),
+        ("指标口径", "待复核行数=有问题的明细行去重；校验问题条数=问题条目总数，同一行可多条（含现金日结）"),
     ]
     write_excel(args.out, rows, issues, cash, months, kpi)
 
     print("已生成：%s" % args.out)
-    print("票据 %d 笔｜收入 %.2f｜支出 %.2f｜净额 %.2f｜毛利率 %.2f%%"
+    print("票据 %d 笔｜收入 %.2f｜支出 %.2f｜净额 %.2f｜毛利率（食材口径）%.2f%%"
           % (len(rows), income, expense, income - expense, ((income - food) / income * 100) if income else 0))
-    print("待复核 %d 条，校验问题 %d 条：" % (review, len(issues)))
+    print("待复核 %d 行（去重），校验问题 %d 条（一行可多条，含现金日结）：" % (review, issue_count))
     for line, kind, note in issues:
-        print("  第%s行 %s %s" % (line or "-", kind, note))
+        print("  第%d行 %s %s" % (line, kind, note))
     for m in months:
-        print("  %s 收入 %.2f 支出 %.2f 净额 %.2f 毛利率 %.2f%% 环比 %s"
+        print("  %s 收入 %.2f 支出 %.2f 净额 %.2f 毛利率（食材口径）%.2f%% 环比 %s"
               % (m["月份"], m["收入"], m["支出"], m["净额"], m["毛利率"] * 100,
                  "-" if m["净额环比"] is None else "%.2f%%" % (m["净额环比"] * 100)))
 

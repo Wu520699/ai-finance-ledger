@@ -32,7 +32,7 @@ HTML = """<!DOCTYPE html>
   header { padding:22px 26px 6px; }
   h1 { margin:0; font-size:21px; letter-spacing:.5px; }
   .sub { margin:6px 0 0; color:var(--muted); font-size:13px; }
-  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr));
           gap:12px; padding:16px 26px 4px; }
   .kpi { background:#fff; border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
   .kpi .label { color:var(--muted); font-size:12px; }
@@ -64,12 +64,12 @@ __KPI__
   <div class="card"><h2>每日收支</h2><div id="c3" class="chart"></div></div>
   <div class="card"><h2>现金日结与库存现金</h2><div id="c4" class="chart"></div></div>
   <div class="card wide">
-    <h2>数据质量：待复核清单</h2>
+    <h2>数据质量：待复核清单（按问题条目列示，一行可多条）</h2>
     <table><thead><tr><th>行号</th><th>问题类型</th><th>说明</th></tr></thead>
     <tbody id="tb"></tbody></table>
   </div>
 </div>
-<footer>票据数据由 AI 从收款截图与票据识别后导出，本页只做汇总与校验展示。</footer>
+<footer>票据数据由 AI 从收款截图与票据识别后导出，本页只做汇总与校验展示。待复核行数按明细行去重；校验问题条数按问题条目计数。</footer>
 <script>
 const D = __DATA__;
 const money = v => v.toLocaleString('zh-CN', {minimumFractionDigits:2, maximumFractionDigits:2});
@@ -199,6 +199,9 @@ def kpi_card(label, value, warn=False):
 def main():
     ap = argparse.ArgumentParser(
         description="生成 AI 票据智能台账 v0.2 经营看板（单页 HTML + 本地 ECharts）。",
+        epilog="指标口径：待复核行数 = 明细台账「校验」列为「待复核」的行数（同一行多个问题只算一行，"
+               "含现金日结这类能定位到现金行的日级问题）；校验问题条数 = 待复核清单条目数（同一行可多条）；"
+               "毛利率（食材口径）=（收入 - 食材成本）/ 收入，未扣人工、房租、水电等费用。",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--src", default=os.path.join(BASE, "data", "raw_tickets_v2.csv"), help="票据流水 CSV 路径")
     ap.add_argument("--out", default=os.path.join(BASE, "web", "dashboard_v2.html"), help="看板 HTML 输出路径")
@@ -210,13 +213,15 @@ def main():
 
     rows, issues = core.load(args.src)
     cash = core.cash_check(rows, issues, args.cash_begin)
+    core.mark_review(rows, issues)  # 与 Excel 同口径：现金日结问题也回写到明细行
     months = core.monthly(rows)
 
     income = sum(r["金额"] for r in rows if r["收付"] == "收")
     expense = sum(r["金额"] for r in rows if r["收付"] == "支")
     food = sum(r["金额"] for r in rows if r["收付"] == "支" and r["科目"] == "主营业务成本-食材")
     days = len({r["日期"] for r in rows if r["日期"]})
-    review = len({i[0] for i in issues if i[0] > 0})
+    review_lines, issue_count = core.review_stats(issues)
+    review = len(review_lines)
     gross = (income - food) / income if income else 0
 
     by_acc = defaultdict(float)
@@ -250,11 +255,12 @@ def main():
         kpi_card("收入合计", "%.2f" % income),
         kpi_card("支出合计", "%.2f" % expense),
         kpi_card("净额", "%.2f" % (income - expense)),
-        kpi_card("毛利率", "%.2f%%" % (gross * 100)),
+        kpi_card("毛利率（食材口径）", "%.2f%%" % (gross * 100)),
         kpi_card("票据笔数", "%d 笔" % len(rows)),
         kpi_card("有交易天数", "%d 天" % days),
         kpi_card("日均支出", "%.2f" % (expense / days if days else 0)),
-        kpi_card("待复核条目", "%d 条" % review, warn=review > 0),
+        kpi_card("待复核行数（去重）", "%d 行" % review, warn=review > 0),
+        kpi_card("校验问题条数（一行可多条）", "%d 条" % issue_count, warn=issue_count > 0),
     ]
     now = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
 
@@ -266,8 +272,8 @@ def main():
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(html)
     print("已生成：%s（%d 字节）" % (args.out, len(html.encode("utf-8"))))
-    print("收入 %.2f｜支出 %.2f｜净额 %.2f｜毛利率 %.2f%%｜待复核 %d 条"
-          % (income, expense, income - expense, gross * 100, review))
+    print("收入 %.2f｜支出 %.2f｜净额 %.2f｜毛利率（食材口径）%.2f%%｜待复核 %d 行｜校验问题 %d 条"
+          % (income, expense, income - expense, gross * 100, review, issue_count))
 
 
 if __name__ == "__main__":
