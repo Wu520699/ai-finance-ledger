@@ -49,6 +49,7 @@ HTML = """<!DOCTYPE html>
   th { color:var(--muted); font-weight:500; font-size:12px; }
   .tag { display:inline-block; padding:1px 8px; border-radius:999px;
          background:#fff1e6; color:#c2410c; font-size:12px; }
+  .tag.hint { background:#eef2ff; color:#4338ca; }
   footer { padding:8px 26px 26px; color:var(--muted); font-size:12px; }
 </style>
 </head>
@@ -67,9 +68,12 @@ __KPI__
     <h2>数据质量：待复核清单（按问题条目列示，一行可多条）</h2>
     <table><thead><tr><th>行号</th><th>问题类型</th><th>说明</th></tr></thead>
     <tbody id="tb"></tbody></table>
+    <h2 style="margin-top:16px">提示（不计入校验问题条数）</h2>
+    <table><thead><tr><th>行号</th><th>提示类型</th><th>说明</th></tr></thead>
+    <tbody id="tb2"></tbody></table>
   </div>
 </div>
-<footer>票据数据由 AI 从收款截图与票据识别后导出，本页只做汇总与校验展示。待复核行数按明细行去重；校验问题条数按问题条目计数。</footer>
+<footer>票据数据由 AI 从收款截图与票据识别后导出，本页只做汇总与校验展示。待复核行数按明细行去重；校验问题条数按问题条目计数；票据号缺失等提示单列，不计入校验问题。</footer>
 <script>
 const D = __DATA__;
 const money = v => v.toLocaleString('zh-CN', {minimumFractionDigits:2, maximumFractionDigits:2});
@@ -165,19 +169,22 @@ if (typeof echarts === 'undefined') {
   }
 }
 
-// 5. 待复核清单
-const tb = document.getElementById('tb');
-if (!D.issues.length) {
-  const tr = document.createElement('tr');
-  tr.innerHTML = '<td colspan="3" style="color:#6b7280">暂无待复核记录</td>';
-  tb.appendChild(tr);
-} else {
-  D.issues.forEach(function(i){
+// 5. 待复核清单 + 提示清单
+function fillList(tbody, list, emptyText, tagClass){
+  if (!list.length) {
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td>'+(i.行号||'—')+'</td><td><span class="tag">'+i.类型+'</span></td><td>'+(i.说明||'')+'</td>';
-    tb.appendChild(tr);
+    tr.innerHTML = '<td colspan="3" style="color:#6b7280">' + emptyText + '</td>';
+    tbody.appendChild(tr);
+    return;
+  }
+  list.forEach(function(i){
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>'+(i.行号||'—')+'</td><td><span class="tag '+tagClass+'">'+i.类型+'</span></td><td>'+(i.说明||'')+'</td>';
+    tbody.appendChild(tr);
   });
 }
+fillList(document.getElementById('tb'), D.issues, '暂无待复核记录', '');
+fillList(document.getElementById('tb2'), D.hints, '暂无提示', 'hint');
 window.addEventListener('resize', function(){
   charts.forEach(function(c){ c.resize(); });
 });
@@ -201,19 +208,21 @@ def main():
         description="生成 AI 票据智能台账 v0.2 经营看板（单页 HTML + 本地 ECharts）。",
         epilog="指标口径：待复核行数 = 明细台账「校验」列为「待复核」的行数（同一行多个问题只算一行，"
                "含现金日结这类能定位到现金行的日级问题）；校验问题条数 = 待复核清单条目数（同一行可多条）；"
+               "票据号缺失等提示单列，不计入校验问题条数；"
                "毛利率（食材口径）=（收入 - 食材成本）/ 收入，未扣人工、房租、水电等费用。",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--src", default=os.path.join(BASE, "data", "raw_tickets_v2.csv"), help="票据流水 CSV 路径")
     ap.add_argument("--out", default=os.path.join(BASE, "web", "dashboard_v2.html"), help="看板 HTML 输出路径")
-    ap.add_argument("--cash-begin", type=float, default=0.0, help="期初库存现金（现金日结累计起点）")
+    # 与 build_ledger_v2.py 保持一致：300 是已提交看板里的期初现金，不是估值。
+    ap.add_argument("--cash-begin", type=float, default=300.0, help="期初库存现金（现金日结累计起点）")
     args = ap.parse_args()
 
     if not os.path.isfile(args.src):
         ap.error("找不到数据文件：%s" % args.src)
 
-    rows, issues = core.load(args.src)
+    rows, issues, hints = core.load(args.src)
     cash = core.cash_check(rows, issues, args.cash_begin)
-    core.mark_review(rows, issues)  # 与 Excel 同口径：现金日结问题也回写到明细行
+    core.mark_review(rows, issues, hints)  # 与 Excel 同口径：现金日结问题也回写到明细行
     months = core.monthly(rows)
 
     income = sum(r["金额"] for r in rows if r["收付"] == "收")
@@ -222,6 +231,7 @@ def main():
     days = len({r["日期"] for r in rows if r["日期"]})
     review_lines, issue_count = core.review_stats(issues)
     review = len(review_lines)
+    hint_count = core.hint_stats(hints)[1]
     gross = (income - food) / income if income else 0
 
     by_acc = defaultdict(float)
@@ -249,6 +259,7 @@ def main():
         "cash": [{"日期": c["日期"], "现金收入": round(c["现金收入"], 2), "现金支出": round(c["现金支出"], 2),
                   "累计库存": round(c["累计库存"], 2)} for c in cash],
         "issues": [{"行号": a if a else "", "类型": b, "说明": c} for a, b, c in issues],
+        "hints": [{"行号": a if a else "", "类型": b, "说明": c} for a, b, c in hints],
     }
 
     cards = [
@@ -261,6 +272,7 @@ def main():
         kpi_card("日均支出", "%.2f" % (expense / days if days else 0)),
         kpi_card("待复核行数（去重）", "%d 行" % review, warn=review > 0),
         kpi_card("校验问题条数（一行可多条）", "%d 条" % issue_count, warn=issue_count > 0),
+        kpi_card("提示条数（不计入校验问题）", "%d 条" % hint_count),
     ]
     now = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
 
@@ -272,8 +284,8 @@ def main():
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(html)
     print("已生成：%s（%d 字节）" % (args.out, len(html.encode("utf-8"))))
-    print("收入 %.2f｜支出 %.2f｜净额 %.2f｜毛利率（食材口径）%.2f%%｜待复核 %d 行｜校验问题 %d 条"
-          % (income, expense, income - expense, gross * 100, review, issue_count))
+    print("收入 %.2f｜支出 %.2f｜净额 %.2f｜毛利率（食材口径）%.2f%%｜待复核 %d 行｜校验问题 %d 条｜提示 %d 条"
+          % (income, expense, income - expense, gross * 100, review, issue_count, hint_count))
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_SRC = os.path.join(BASE, "data", "raw_tickets.csv")
+DEFAULT_SRC = os.path.join(BASE, "data", "raw_tickets_v2.csv")
 DEFAULT_OUT = os.path.join(BASE, "out", "台账_v2.xlsx")
 DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y年%m月%d日")
 MONEY_FMT = "#,##0.00"
@@ -87,8 +87,13 @@ def parse_date(text):
 
 
 def load(src):
-    """读入并逐行校验；返回 (rows, issues)。issues: [(行号, 问题类型, 说明)]"""
-    rows, issues = [], []
+    """读入并逐行校验；返回 (rows, issues, hints)。
+
+    issues 是校验问题（计入待复核行数 / 校验问题条数）；
+    hints 是提示类（如票据号缺失），单独记录、不计入「校验问题」口径。
+    两者元素均为 (行号, 类型, 说明)。
+    """
+    rows, issues, hints = [], [], []
     with open(src, "r", encoding="utf-8-sig", newline="") as f:
         for idx, r in enumerate(csv.DictReader(f), start=2):
             r = r or {}
@@ -117,6 +122,10 @@ def load(src):
                 amt = 0.0
             elif amt <= 0:
                 issues.append((idx, "金额非正数", amt_text))
+
+            # 票据号缺失只提示、不算错误：现金临时工等本就没有票，标出来让人看一眼即可
+            if not tno:
+                hints.append((idx, "票据号缺失", "非必填，请确认是否确无票据（如现金临时工）"))
 
             rows.append({
                 "行号": idx,
@@ -159,8 +168,8 @@ def load(src):
         if len(lines) > 1:
             issues.append((lines[1], "同一张图对应多笔", img))
 
-    mark_review(rows, issues)
-    return rows, issues
+    mark_review(rows, issues, hints)
+    return rows, issues, hints
 
 
 def review_stats(issues):
@@ -172,11 +181,26 @@ def review_stats(issues):
     return lines, len(issues)
 
 
-def mark_review(rows, issues):
-    """按问题行号回写明细台账「校验」列，保证与待复核行数一致。"""
+def hint_stats(hints):
+    """提示类口径：返回 (提示行号去重列表, 提示条目数)。
+
+    提示（如票据号缺失）单列，不参与「校验问题」的计数。
+    """
+    lines = sorted({i[0] for i in hints if i[0] > 0})
+    return lines, len(hints)
+
+
+def mark_review(rows, issues, hints=None):
+    """回写明细台账「校验」列：待复核（有问题）> 提示（仅提示）> OK。"""
     flag = set(review_stats(issues)[0])
+    hint = set(hint_stats(hints or [])[0])
     for r in rows:
-        r["校验"] = "待复核" if r["行号"] in flag else "OK"
+        if r["行号"] in flag:
+            r["校验"] = "待复核"
+        elif r["行号"] in hint:
+            r["校验"] = "提示"
+        else:
+            r["校验"] = "OK"
 
 
 def cash_check(rows, issues, begin=0.0):
@@ -228,7 +252,7 @@ def monthly(rows):
     return out
 
 
-def write_excel(path, rows, issues, cash, months, kpi):
+def write_excel(path, rows, issues, hints, cash, months, kpi):
     wb = Workbook()
     head_font = Font(bold=True)
     head_fill = PatternFill("solid", fgColor="DCE6F1")
@@ -271,6 +295,10 @@ def write_excel(path, rows, issues, cash, months, kpi):
     # 待复核清单
     sheet("待复核清单", ["行号", "问题类型", "说明"],
           [[a, b, c] for a, b, c in issues], [6, 20, 46])
+
+    # 提示清单（单独记录，不计入校验问题条数）
+    sheet("提示清单", ["行号", "提示类型", "说明"],
+          [[a, b, c] for a, b, c in hints], [6, 20, 46])
 
     # 科目汇总
     by_acc = defaultdict(float)
@@ -324,19 +352,22 @@ def main():
         description="AI 票据智能台账 v0.2：数据校验、现金日结、月度汇总并输出 Excel 台账。",
         epilog="指标口径：待复核行数 = 明细台账「校验」列为「待复核」的行数（同一行多个问题只算一行，"
                "含现金日结这类能定位到现金行的日级问题）；校验问题条数 = 「待复核清单」中的问题条目总数"
-               "（同一行可有多条，故通常大于等于待复核行数）。",
+               "（同一行可有多条，故通常大于等于待复核行数）；票据号缺失等提示单列于「提示清单」，"
+               "不计入校验问题条数。",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ap.add_argument("--src", default=DEFAULT_SRC, help="票据流水 CSV 路径")
     ap.add_argument("--out", default=DEFAULT_OUT, help="台账 Excel 输出路径")
-    ap.add_argument("--cash-begin", type=float, default=0.0, help="期初库存现金（现金日结累计起点）")
+    # 300 是已提交看板（web/dashboard_v2.html）对应的期初现金，不是估值；若改成 0，
+    # 9/2、9/6 的现金支出会把累计库存压成负数（9/12 的 300 元现金采购更会到 -249）。
+    ap.add_argument("--cash-begin", type=float, default=300.0, help="期初库存现金（现金日结累计起点）")
     args = ap.parse_args()
 
     if not os.path.isfile(args.src):
         ap.error("找不到数据文件：%s" % args.src)
 
-    rows, issues = load(args.src)
+    rows, issues, hints = load(args.src)
     cash = cash_check(rows, issues, args.cash_begin)
-    mark_review(rows, issues)  # 现金日结问题也要回写到明细行的「校验」列
+    mark_review(rows, issues, hints)  # 现金日结问题也要回写到明细行的「校验」列
     months = monthly(rows)
 
     income = sum(r["金额"] for r in rows if r["收付"] == "收")
@@ -344,6 +375,7 @@ def main():
     food = sum(r["金额"] for r in rows if r["收付"] == "支" and r["科目"] == "主营业务成本-食材")
     days = len({r["日期"] for r in rows if r["日期"]})
     review_lines, issue_count = review_stats(issues)
+    hint_lines, hint_count = hint_stats(hints)
     review = len(review_lines)
     worst = max(rows, key=lambda r: r["金额"]) if rows else None
 
@@ -359,17 +391,22 @@ def main():
         ("最大单笔", "%s 元（%s）" % (round(worst["金额"], 2), worst["摘要"]) if worst else "-"),
         ("待复核行数（去重）", review),
         ("校验问题条数（一行可多条）", issue_count),
+        ("提示条数（不计入校验问题）", hint_count),
         ("校验通过率（按行）", round(1 - review / len(rows), 4) if rows else 0),
-        ("指标口径", "待复核行数=有问题的明细行去重；校验问题条数=问题条目总数，同一行可多条（含现金日结）"),
+        ("指标口径", "待复核行数=有问题的明细行去重；校验问题条数=问题条目总数，同一行可多条（含现金日结）；"
+                     "票据号缺失等提示单列，不计入校验问题"),
     ]
-    write_excel(args.out, rows, issues, cash, months, kpi)
+    write_excel(args.out, rows, issues, hints, cash, months, kpi)
 
     print("已生成：%s" % args.out)
     print("票据 %d 笔｜收入 %.2f｜支出 %.2f｜净额 %.2f｜毛利率（食材口径）%.2f%%"
           % (len(rows), income, expense, income - expense, ((income - food) / income * 100) if income else 0))
-    print("待复核 %d 行（去重），校验问题 %d 条（一行可多条，含现金日结）：" % (review, issue_count))
+    print("待复核 %d 行（去重），校验问题 %d 条（一行可多条，含现金日结）；提示 %d 条（不计入校验问题）："
+          % (review, issue_count, hint_count))
     for line, kind, note in issues:
         print("  第%d行 %s %s" % (line, kind, note))
+    for line, kind, note in hints:
+        print("  第%d行 [提示] %s %s" % (line, kind, note))
     for m in months:
         print("  %s 收入 %.2f 支出 %.2f 净额 %.2f 毛利率（食材口径）%.2f%% 环比 %s"
               % (m["月份"], m["收入"], m["支出"], m["净额"], m["毛利率"] * 100,
